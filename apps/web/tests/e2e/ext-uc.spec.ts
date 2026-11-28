@@ -55,7 +55,9 @@ test('nhật ký hoạt động: lọc theo hành động; dòng do service ghi 
     (await request.post(`${API}/api/admin/attributes/3/values`, { headers: h, data: { value } })).status(),
   ).toBe(201);
   // seed không có mô hình: tạo một mô hình đã duyệt
-  const sofa = (await (await request.get(`${API}/api/products/sofa-nordic`)).json()).data as { id: number };
+  const sofaRes = await request.get(`${API}/api/products/sofa-nordic`);
+  expect(sofaRes.status(), `GET /api/products/sofa-nordic trả ${sofaRes.status()}`).toBe(200);
+  const sofa = (await sofaRes.json()).data as { id: number };
   await ensureModel(request, sofa.id);
   // PATCH đặt mô hình chính khi mô hình ĐÃ là chính: service không ghi log ⇒ interceptor ghi dòng "Tự động"
   const models = (await (await request.get(`${API}/api/admin/models?pageSize=100`, { headers: h })).json())
