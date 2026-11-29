@@ -1,13 +1,24 @@
 // Chạy toàn bộ Playwright với API THẬT bằng một lệnh:  npm run test:e2e:real
 //   1. dừng tiến trình test còn sót (API 4002, web 3100) rồi build API
-//   2. khởi động API test (DB aurelia_test, cổng 4002)
-//   3. với từng nhóm test (tuần tự, đúng thứ tự cần thiết): reset aurelia_test bằng scripts/db-reset.mjs → chạy Playwright
+//   2. với từng nhóm test (tuần tự, đúng thứ tự cần thiết): dừng API → reset aurelia_test bằng scripts/db-reset.mjs →
+//      khởi động lại API (DB aurelia_test, cổng 4002) → chờ /health → chạy Playwright. Khởi động lại vì reset cắt các
+//      kết nối trong pool Prisma của API đang chạy: request đầu tiên sau reset có thể nhận 500 (Server has closed the connection)
+//   3. stdout/stderr của API mỗi nhóm lưu ở .e2e-logs/<nhóm>.log
 //   4. luôn dọn tiến trình API khi xong (kể cả khi lỗi / Ctrl+C)
 // Chỉ đụng aurelia_test; không bao giờ đụng aurelia_dev/aurelia_demo.
 // Tùy chọn: E2E_ONLY=admin-m3 (chạy một nhóm theo tên), E2E_API_PORT, E2E_WEB_PORT, SKIP_BUILD=1
 import { spawn, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  closeSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  writeFileSync,
+} from 'node:fs';
 import { resolve } from 'node:path';
 
 const root = resolve(import.meta.dirname, '..');
@@ -114,9 +125,16 @@ function killTree(child) {
   else child.kill('SIGKILL');
 }
 
-async function waitHealth(url, ms = 120_000) {
+async function waitHealth(url, ms = 120_000, proc = null, logFile = '') {
   const t0 = Date.now();
+  const tail = () =>
+    logFile && existsSync(logFile)
+      ? `
+${readFileSync(logFile, 'utf8').slice(-2000)}`
+      : '';
   while (Date.now() - t0 < ms) {
+    if (proc && proc.exitCode !== null)
+      throw new Error(`API thoát mã ${proc.exitCode} trước khi sẵn sàng${tail()}`);
     try {
       const r = await fetch(url);
       if (r.ok) return;
@@ -125,7 +143,7 @@ async function waitHealth(url, ms = 120_000) {
     }
     await new Promise((r) => setTimeout(r, 1500));
   }
-  throw new Error(`API không sẵn sàng sau ${ms / 1000}s (${url})`);
+  throw new Error(`API không sẵn sàng sau ${ms / 1000}s (${url})${tail()}`);
 }
 
 /**
@@ -161,15 +179,50 @@ async function warmUpApi() {
 }
 
 let api = null;
+let apiLogFd = null;
+function closeApiLog() {
+  if (apiLogFd !== null) {
+    try {
+      closeSync(apiLogFd);
+    } catch {
+      /* đã đóng */
+    }
+    apiLogFd = null;
+  }
+}
 function cleanup() {
   killTree(api);
   killPort(API_PORT);
   killPort(WEB_PORT);
+  closeApiLog();
 }
 process.on('SIGINT', () => {
   cleanup();
   process.exit(130);
 });
+process.on('SIGTERM', () => {
+  cleanup();
+  process.exit(143);
+});
+
+/** Dừng hẳn API (cả tiến trình con do dotenv-cli sinh ra, giữ cổng) và chờ cổng được nhả */
+async function stopApi() {
+  killTree(api);
+  killPort(API_PORT);
+  api = null;
+  closeApiLog();
+  const t0 = Date.now();
+  for (;;) {
+    try {
+      await fetch(`http://localhost:${API_PORT}/health`, { signal: AbortSignal.timeout(1000) });
+    } catch {
+      return; // không còn ai trả lời ở cổng
+    }
+    if (Date.now() - t0 > 20_000) throw new Error(`Không dừng được API ở cổng ${API_PORT} sau 20s`);
+    killPort(API_PORT);
+    await new Promise((r) => setTimeout(r, 500));
+  }
+}
 process.on('exit', cleanup);
 
 /** Tạo bucket test (public cho đọc ẩn danh, private) nếu chưa có; báo rõ nếu MinIO không chạy */
@@ -267,40 +320,36 @@ async function main() {
     HTTP_ERROR_LOG_FILE: apiErrorLog, // mọi response >= 400 của API e2e (xem .e2e-logs/)
   };
 
-  // reset lần đầu để API khởi động trên DB sẵn sàng
-  log(`reset ${DB}`);
-  const first = spawnSync(process.execPath, ['scripts/db-reset.mjs', DB], {
-    cwd: root,
-    stdio: 'inherit',
-    env: { ...process.env, API_PORT },
-  });
-  if (first.status !== 0) throw new Error(`Reset ${DB} thất bại`);
-
   if (MINIO) await ensureTestBuckets();
-  log(`khởi động API test (cổng ${API_PORT}, DB ${DB}, storage ${MINIO ? 'MINIO thật' : 'local'})`);
   const dotenv = resolve(root, 'node_modules/dotenv-cli/cli.js');
-  api = spawn(process.execPath, [dotenv, '-e', '../../.env', '--', process.execPath, 'dist/main.js'], {
-    cwd: apiDir,
-    env: apiEnv,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  let apiLog = '';
-  api.stdout.on('data', (d) => (apiLog = (apiLog + d).slice(-4000)));
-  api.stderr.on('data', (d) => (apiLog = (apiLog + d).slice(-4000)));
-  api.on('exit', (c) => c && console.error(`[e2e-real] API thoát mã ${c}\n${apiLog}`));
-  await waitHealth(`http://localhost:${API_PORT}/health`);
+  /** Khởi động API cho một nhóm; stdout/stderr ghi thẳng vào .e2e-logs/<nhóm>.log */
+  const startApi = async (group) => {
+    const logFile = resolve(logDir, `${group}.log`);
+    apiLogFd = openSync(logFile, 'w');
+    log(
+      `khởi động API test (cổng ${API_PORT}, DB ${DB}, storage ${MINIO ? 'MINIO thật' : 'local'}) → ${logFile}`,
+    );
+    api = spawn(process.execPath, [dotenv, '-e', '../../.env', '--', process.execPath, 'dist/main.js'], {
+      cwd: apiDir,
+      env: apiEnv,
+      stdio: ['ignore', apiLogFd, apiLogFd],
+    });
+    await waitHealth(`http://localhost:${API_PORT}/health`, 120_000, api, logFile);
+  };
 
   const only = process.env.E2E_ONLY;
   const results = [];
   for (const g of GROUPS) {
     if (only && g.name !== only) continue;
-    log(`nhóm "${g.name}": reset ${DB} + chạy Playwright`);
+    log(`nhóm "${g.name}": dừng API → reset ${DB} → khởi động lại API → chạy Playwright`);
+    await stopApi();
     const r = spawnSync(process.execPath, ['scripts/db-reset.mjs', DB], {
       cwd: root,
       stdio: 'inherit',
       env: { ...process.env, API_PORT },
     });
     if (r.status !== 0) throw new Error(`Reset ${DB} thất bại`);
+    await startApi(g.name);
     await warmUpApi();
     const args = [
       resolve(root, 'node_modules/@playwright/test/cli.js'),
